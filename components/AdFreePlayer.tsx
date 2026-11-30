@@ -44,10 +44,18 @@ export interface ServerOption {
   description: string;
 }
 
+interface StreamQualityOption {
+  quality: string;
+  resolution?: string;
+  bandwidth?: number;
+  url?: string;
+}
+
 interface AdFreePlayerProps {
   streamUrl?: string | null;
   embedUrl?: string | null;
   format?: "hls" | "mp4" | "embed";
+  streamQualities?: StreamQualityOption[];
   title?: string;
   poster?: string;
   mediaId: string;
@@ -72,6 +80,7 @@ export default function AdFreePlayer({
   streamUrl,
   embedUrl,
   format,
+  streamQualities = [],
   title,
   poster,
   mediaId,
@@ -122,6 +131,10 @@ export default function AdFreePlayer({
   const [currentQuality, setCurrentQuality] = useState<number>(-1); // -1 = Auto
   const [activeLiveLevel, setActiveLiveLevel] = useState<number>(-1);
   const [activeSubtitle, setActiveSubtitle] = useState<number>(-1); // -1 = Off
+  const [hlsSubtitles, setHlsSubtitles] = useState<{ label: string; lang: string; index: number }[]>([]);
+  const [activeMp4Url, setActiveMp4Url] = useState<string | null>(null);
+  const [forceEmbedFallback, setForceEmbedFallback] = useState<boolean>(false);
+  const pendingSeekRef = useRef<number | null>(null);
   const [parsedAudioTracks, setParsedAudioTracks] = useState<{ label: string; lang: string; index: number }[]>(
     () =>
       audioTracks && audioTracks.length > 0
@@ -356,10 +369,20 @@ export default function AdFreePlayer({
     }
   }, [initialTime, resumeTime, duration, currentTime]);
 
-  // Initialize HLS.js
+  // Reset MP4 override & embed fallback when source or server changes
+  useEffect(() => {
+    setActiveMp4Url(null);
+    setForceEmbedFallback(false);
+    setHlsSubtitles([]);
+    setActiveSubtitle(-1);
+  }, [streamUrl, currentServer]);
+
+  const effectiveStreamUrl = activeMp4Url || streamUrl;
+
+  // Initialize HLS.js or MP4
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !streamUrl) return;
+    if (!video || !effectiveStreamUrl || forceEmbedFallback) return;
 
     if ("autoPictureInPicture" in video) {
       try {
@@ -370,19 +393,39 @@ export default function AdFreePlayer({
     setIsLoading(true);
     setHasError(false);
 
-    const isMp4 = format === "mp4" || streamUrl.endsWith(".mp4") || streamUrl.includes(".mp4");
+    const isMp4 =
+      format === "mp4" ||
+      effectiveStreamUrl.endsWith(".mp4") ||
+      effectiveStreamUrl.includes(".mp4");
 
     if (isMp4) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
-      video.src = streamUrl;
+
+      if (streamQualities && streamQualities.length > 0) {
+        setQualities(
+          streamQualities.map((q, idx) => ({
+            label: q.quality || q.resolution || `Quality ${idx + 1}`,
+            index: idx,
+          }))
+        );
+        if (!activeMp4Url) {
+          setCurrentQuality(0);
+        }
+      }
+
+      video.src = effectiveStreamUrl;
       video.load();
 
       const onLoadedMetadata = () => {
         setIsLoading(false);
         setDuration(video.duration || 0);
+        if (pendingSeekRef.current !== null && pendingSeekRef.current > 0) {
+          video.currentTime = pendingSeekRef.current;
+          pendingSeekRef.current = null;
+        }
         video.play().then(() => setIsPlaying(true)).catch(() => {});
       };
 
@@ -412,6 +455,9 @@ export default function AdFreePlayer({
         video.removeEventListener("loadedmetadata", onLoadedMetadata);
         video.removeEventListener("canplay", onCanPlay);
         video.removeEventListener("error", onError);
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
       };
     } else if (Hls.isSupported()) {
       if (hlsRef.current) {
@@ -439,7 +485,7 @@ export default function AdFreePlayer({
       });
 
       hlsRef.current = hls;
-      hls.loadSource(streamUrl);
+      hls.loadSource(effectiveStreamUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
@@ -449,6 +495,18 @@ export default function AdFreePlayer({
           index: idx,
         }));
         setQualities(parsedQualities);
+
+        if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+          setHlsSubtitles(
+            hls.subtitleTracks.map((s, idx) => ({
+              label: s.name || resolveLanguageInfo(s.lang, s.name).name,
+              lang: s.lang || "und",
+              index: idx,
+            }))
+          );
+          hls.subtitleTrack = -1;
+          hls.subtitleDisplay = false;
+        }
 
         // Parse and configure audio tracks
         if (hls.audioTracks && hls.audioTracks.length > 0) {
@@ -548,6 +606,18 @@ export default function AdFreePlayer({
         }
       });
 
+      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_event, data) => {
+        if (data.subtitleTracks && data.subtitleTracks.length > 0) {
+          setHlsSubtitles(
+            data.subtitleTracks.map((s, idx) => ({
+              label: s.name || resolveLanguageInfo(s.lang, s.name).name,
+              lang: s.lang || "und",
+              index: idx,
+            }))
+          );
+        }
+      });
+
       hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_event, data) => {
         if (typeof data.id === "number" && data.id >= 0) {
           setActiveAudioTrack(data.id);
@@ -600,7 +670,7 @@ export default function AdFreePlayer({
       });
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
       // Native HLS on Safari
-      video.src = streamUrl;
+      video.src = effectiveStreamUrl;
       video.addEventListener("loadedmetadata", () => {
         setIsLoading(false);
         video.play().then(() => setIsPlaying(true)).catch(() => {});
@@ -618,7 +688,7 @@ export default function AdFreePlayer({
         hlsRef.current = null;
       }
     };
-  }, [streamUrl, retryKey]);
+  }, [effectiveStreamUrl, format, retryKey, forceEmbedFallback]);
 
   // Video Event Handlers
   const handleTimeUpdate = () => {
@@ -685,13 +755,22 @@ export default function AdFreePlayer({
   };
 
   const changeQuality = (levelIndex: number) => {
-    if (!hlsRef.current) return;
-    if (levelIndex === -1) {
-      hlsRef.current.currentLevel = -1; // Auto
-      setCurrentQuality(-1);
-    } else {
-      hlsRef.current.currentLevel = levelIndex;
-      setCurrentQuality(levelIndex);
+    if (hlsRef.current) {
+      if (levelIndex === -1) {
+        hlsRef.current.currentLevel = -1; // Auto
+        setCurrentQuality(-1);
+      } else {
+        hlsRef.current.currentLevel = levelIndex;
+        setCurrentQuality(levelIndex);
+      }
+    } else if (streamQualities && streamQualities.length > 0) {
+      const targetIdx = levelIndex === -1 ? 0 : levelIndex;
+      const targetUrl = streamQualities[targetIdx]?.url;
+      if (targetUrl) {
+        pendingSeekRef.current = videoRef.current?.currentTime || 0;
+        setActiveMp4Url(targetUrl);
+        setCurrentQuality(targetIdx);
+      }
     }
     setActiveMenu("none");
     triggerShowControls();
@@ -709,10 +788,15 @@ export default function AdFreePlayer({
 
   const changeSubtitle = (index: number) => {
     setActiveSubtitle(index);
-    const video = videoRef.current;
-    if (video && video.textTracks) {
-      for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = i === index ? "showing" : "disabled";
+    if (hlsRef.current && hlsSubtitles.length > 0) {
+      hlsRef.current.subtitleTrack = index;
+      hlsRef.current.subtitleDisplay = index >= 0;
+    } else {
+      const video = videoRef.current;
+      if (video && video.textTracks) {
+        for (let i = 0; i < video.textTracks.length; i++) {
+          video.textTracks[i].mode = i === index ? "showing" : "disabled";
+        }
       }
     }
     setActiveMenu("none");
@@ -939,9 +1023,9 @@ export default function AdFreePlayer({
     }
   };
 
-  // Check if we should render in Cloud Embed mode (if format is "embed" or no direct streamUrl is available)
+  // Check if we should render in Cloud Embed mode (if format is "embed", user switched to fallback, or no direct streamUrl is available)
   const isEmbedMode =
-    format === "embed" || (!streamUrl && Boolean(embedUrl || tmdbId));
+    forceEmbedFallback || format === "embed" || (!streamUrl && Boolean(embedUrl || tmdbId));
 
   const activeEmbedUrl = tmdbId
     ? getEmbedFallbackUrl(
@@ -1188,14 +1272,31 @@ export default function AdFreePlayer({
                   e.stopPropagation();
                   setHasError(false);
                   setIsLoading(true);
-                  const nextServer = currentServer === "server1" ? "server2" : "server1";
-                  onServerChange(nextServer);
-                  setLanguageNotice(`Switched to ${nextServer === "server1" ? "Server 1 (Ultra Cloud)" : "Server 2 (Multi-Audio)"}`);
+                  const currentIdx = servers.findIndex((s) => s.id === currentServer);
+                  const nextSrv =
+                    servers.length > 1
+                      ? servers[(currentIdx + 1) % servers.length]
+                      : { id: currentServer === "server1" ? "server2" : "server1", name: "Backup Server" };
+                  onServerChange(nextSrv.id);
+                  setLanguageNotice(`Switched to ${nextSrv.name}`);
                   setTimeout(() => setLanguageNotice(null), 3000);
                 }}
                 className="px-5 py-2.5 bg-white text-black hover:bg-white/90 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-all cursor-pointer"
               >
-                Switch to {currentServer === "server1" ? "Server 2 (Backup)" : "Server 1 (Cloud)"}
+                Switch to Next Server
+              </button>
+            )}
+            {(embedUrl || tmdbId) && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHasError(false);
+                  setForceEmbedFallback(true);
+                }}
+                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-black rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-all cursor-pointer"
+              >
+                Use Cloud Embed
               </button>
             )}
             <button
@@ -1492,12 +1593,12 @@ export default function AdFreePlayer({
                 <span className="text-sm tracking-wide">Off</span>
               </button>
 
-              {/* Subtitles list */}
-              {subtitles.map((sub, idx) => {
+              {/* Subtitles list (HLS native subtitle tracks or direct VTT tracks) */}
+              {(hlsSubtitles.length > 0 ? hlsSubtitles : subtitles).map((sub, idx) => {
                 const isSelected = activeSubtitle === idx;
                 return (
                   <button
-                    key={sub.url || idx}
+                    key={"url" in sub ? sub.url || idx : `hls-sub-${idx}`}
                     type="button"
                     onClick={() => changeSubtitle(idx)}
                     className={`w-full flex items-center px-4 py-2.5 text-left cursor-pointer transition-colors ${
@@ -1574,8 +1675,13 @@ export default function AdFreePlayer({
                           const localIdx = parsedAudioTracks.findIndex((t) =>
                             isLanguageMatch(track.name, { label: t.label, lang: t.lang })
                           );
-                          if (localIdx >= 0) {
+                          if (localIdx >= 0 && hlsRef.current) {
                             changeAudioTrack(localIdx);
+                          } else if (onServerChange) {
+                            onServerChange(track.serverId, track.name);
+                            setLanguageNotice(`Loading ${track.name} audio...`);
+                            setTimeout(() => setLanguageNotice(null), 3500);
+                            setActiveMenu("none");
                           }
                         }
                       }}

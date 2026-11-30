@@ -88,11 +88,12 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const isMp4 = Boolean(
-      streamData.masterPlaylistUrl.includes(".mp4") &&
+    const isMp4 =
+      streamData.format === "mp4" ||
+      Boolean(
+        streamData.masterPlaylistUrl.includes(".mp4") &&
         !streamData.masterPlaylistUrl.includes(".m3u8")
-    );
-
+      );
 
     const encryptedMasterToken = encryptStreamUrl(
       streamData.masterPlaylistUrl,
@@ -102,11 +103,13 @@ export async function GET(request: NextRequest) {
     const langSuffix = lang ? `&lang=${encodeURIComponent(lang)}` : "";
     const finalStreamUrl = `/api/stream/proxy?d=${encryptedMasterToken}${langSuffix}`;
 
-    // All streams route through proxy to inject correct upstream Referer headers
-    const proxiedSubtitles = streamData.subtitles.map((sub) => ({
-      ...sub,
-      url: `/api/stream/proxy?d=${encryptStreamUrl(sub.url, streamData.referer)}`,
-    }));
+    // Only expose direct WebVTT subtitles to HTML <track>; HLS M3U8 subtitles are handled natively by Hls.js
+    const proxiedSubtitles = streamData.subtitles
+      .filter((sub) => sub.format !== "hls" && !sub.url.includes("/playlist") && !sub.url.includes(".m3u8"))
+      .map((sub) => ({
+        ...sub,
+        url: `/api/stream/proxy?d=${encryptStreamUrl(sub.url, streamData.referer)}`,
+      }));
 
     const validAudioTracks = streamData.audioTracks.filter(
       (audio) =>
@@ -139,6 +142,9 @@ export async function GET(request: NextRequest) {
           quality: q.quality,
           resolution: q.resolution,
           bandwidth: q.bandwidth,
+          ...(isMp4 && q.url
+            ? { url: `/api/stream/proxy?d=${encryptStreamUrl(q.url, streamData.referer)}` }
+            : {}),
         })),
         subtitles: proxiedSubtitles,
         audioTracks: proxiedAudioTracks,
@@ -148,13 +154,13 @@ export async function GET(request: NextRequest) {
           availableServers && availableServers.length > 0
             ? availableServers
             : [
-                {
-                  id: server,
-                  name: streamData.provider || "Server 1",
-                  badge: "1080p Ultra HD",
-                  description: "Direct stream",
-                },
-              ],
+              {
+                id: server,
+                name: streamData.provider || "Server 1",
+                badge: "1080p Ultra HD",
+                description: "Direct stream",
+              },
+            ],
         availableLanguages,
       },
       {

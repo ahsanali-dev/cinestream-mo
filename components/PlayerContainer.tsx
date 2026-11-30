@@ -67,7 +67,7 @@ interface StreamData {
   format?: "hls" | "mp4" | "embed";
   subtitles?: { label: string; lang: string; url: string }[];
   audioTracks?: { label: string; lang: string; url?: string; default?: boolean }[];
-  qualities?: string[];
+  qualities?: { quality: string; resolution?: string; bandwidth?: number; url?: string }[];
   provider?: string;
   currentServer?: string;
   availableServers?: { id: string; name: string; badge: string; description: string }[];
@@ -862,6 +862,7 @@ export default function PlayerContainer({
                 streamUrl={directStream.streamUrl || undefined}
                 embedUrl={directStream.embedUrl}
                 format={directStream.format}
+                streamQualities={directStream.qualities}
                 title={title || (type === "tv" ? `Season ${selectedSeason} • Episode ${selectedEpisode}` : undefined)}
                 poster={backdropPath ? `https://image.tmdb.org/t/p/w1280${backdropPath}` : undefined}
                 mediaId={`${id}-${type}-${selectedSeason}-${selectedEpisode}`}
@@ -999,7 +1000,7 @@ export default function PlayerContainer({
         {/* 2. Stream Servers & Audio Languages Box (Brought below Title & Names) */}
         <div className="bg-[#0f0f12]/95 border border-white/10 rounded-2xl sm:rounded-3xl p-4 sm:p-5 md:p-6 space-y-4 shadow-2xl backdrop-blur-xl">
           {/* Smart Stream Servers Selector (if available) */}
-          {/* {availableServers.length > 0 && (
+          {availableServers.length > 0 && (
             <div className="space-y-2.5 pb-3 border-b border-white/10">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-black uppercase tracking-wider text-white/50 flex items-center gap-2">
@@ -1035,7 +1036,7 @@ export default function PlayerContainer({
                 })}
               </div>
             </div>
-          )} */}
+          )}
 
           {/* If no verified direct servers exist and playback error occurred, show smart status banner */}
           {availableServers.length === 0 && !isDirectLoading && directError && !directStream?.embedUrl && (

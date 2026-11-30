@@ -15,16 +15,6 @@ const CORS_HEADERS = {
 };
 
 /**
- * Offload multi-gigabyte video binary chunks (.ts, .jpg, .mp4) to Cloudflare Worker
- * with unlimited free bandwidth, keeping Vercel strictly on lightweight manifest proxying.
- */
-const CF_WORKER_PROXY =
-  process.env.CLOUDFLARE_WORKER_PROXY_URL ||
-  process.env.STREAM_PROXY_URL ||
-  process.env.DENO_PROXY_URL ||
-  "https://cinestream-proxy.ahsan-dev98.workers.dev";
-
-/**
  * Robust URL sanitizer for upstream CDN & M3U8 relative/malformed paths
  */
 function sanitizeTargetUrl(rawUrl: string, baseUrl: string): string | null {
@@ -88,9 +78,11 @@ function getTargetReferer(targetUrl: string, existingReferer?: string): string {
   }
   if (
     targetUrl.includes("hakunaymatata.com") ||
-    targetUrl.includes("bcdnxw") ||
-    targetUrl.includes("videodownloader")
+    targetUrl.includes("bcdnxw")
   ) {
+    return existingReferer || "https://moviebox.ac/";
+  }
+  if (targetUrl.includes("videodownloader")) {
     return "https://videodownloader.site/";
   }
   if (
@@ -139,6 +131,7 @@ async function fetchHttp2(
   targetUrl: string,
   headers: Record<string, string>,
   signal?: AbortSignal,
+  method: "GET" | "HEAD" = "GET",
 ): Promise<UpstreamResponse> {
   const parsed = new URL(targetUrl);
   const session = getHttp2Session(parsed.origin);
@@ -147,7 +140,7 @@ async function fetchHttp2(
     let req: http2.ClientHttp2Stream;
 
     const reqHeaders: http2.OutgoingHttpHeaders = {
-      ":method": "GET",
+      ":method": method,
       ":path": parsed.pathname + parsed.search,
       ":authority": parsed.host,
       ":scheme": parsed.protocol.replace(":", ""),
@@ -242,6 +235,7 @@ async function fetchUpstream(
   targetUrl: string,
   requestHeaders: Record<string, string>,
   signal?: AbortSignal,
+  method: "GET" | "HEAD" = "GET",
 ): Promise<UpstreamResponse> {
   const isHttps = targetUrl.startsWith("https://");
   const isAlibabaCdn =
@@ -251,7 +245,7 @@ async function fetchUpstream(
   // Proactively use HTTP/2 for Alibaba Cloud CDN nodes (which enforce HTTP/2 from cloud datacenters)
   if (isHttps && isAlibabaCdn) {
     try {
-      return await fetchHttp2(targetUrl, requestHeaders, signal);
+      return await fetchHttp2(targetUrl, requestHeaders, signal, method);
     } catch (h2Err) {
       console.warn("HTTP/2 initial fetch failed, falling back to standard fetch:", h2Err);
     }
@@ -266,6 +260,7 @@ async function fetchUpstream(
 
   try {
     const res = await fetch(targetUrl, {
+      method,
       headers: requestHeaders,
       signal: controller.signal,
       cache: "no-store",
@@ -273,7 +268,7 @@ async function fetchUpstream(
 
     // If server demands HTTP protocol upgrade (426 Upgrade Required), immediately upgrade to HTTP/2
     if (res.status === 426 && isHttps) {
-      return await fetchHttp2(targetUrl, requestHeaders, signal);
+      return await fetchHttp2(targetUrl, requestHeaders, signal, method);
     }
 
     return {
@@ -351,10 +346,12 @@ export async function GET(request: NextRequest) {
       requestHeaders["Range"] = clientRange;
     }
 
+    const reqMethod = request.method === "HEAD" ? "HEAD" : "GET";
     const upstreamRes = await fetchUpstream(
       targetUrl,
       requestHeaders,
       request.signal,
+      reqMethod,
     );
 
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
@@ -521,25 +518,26 @@ export async function GET(request: NextRequest) {
             const encryptedToken = encryptStreamUrl(fullChildUrl, referer);
             rewrittenLines.push(`/api/stream/proxy?d=${encryptedToken}`);
           } else if (line.startsWith("http://") || line.startsWith("https://")) {
-            // Absolute segment URL from edge CDN (e.g. *.redzebra93.fun) has native CORS (*). Keep direct for ultra-fast zero-proxy streaming.
-            if (line.includes("redzebra93.fun") || line.includes("vixsrc")) {
-              rewrittenLines.push(line);
-            } else if (CF_WORKER_PROXY) {
-              rewrittenLines.push(`${CF_WORKER_PROXY}?url=${encodeURIComponent(line)}`);
-            } else {
+            // Proxy NetMirror/protected CDN segments so Referer & video/mp2t Content-Type are enforced;
+            // keep open edge CDN segments (e.g. VixSrc *.boats with native CORS *) direct for zero-proxy speed.
+            const needsProxy =
+              line.includes("freecdn") ||
+              line.includes("nm-cdn") ||
+              line.includes("nfmirrorcdn") ||
+              line.includes("net52.cc") ||
+              line.includes("net77.cc");
+            if (needsProxy) {
               const encryptedToken = encryptStreamUrl(line, referer);
               rewrittenLines.push(`/api/stream/proxy?d=${encryptedToken}`);
+            } else {
+              rewrittenLines.push(line);
             }
           } else {
-            // Relative segment (.ts / .jpg)
+            // Relative segment (.ts / .jpg / .js)
             const fullSegmentUrl =
               sanitizeTargetUrl(line, targetUrl) || new URL(line, targetUrl).href;
-            if (CF_WORKER_PROXY) {
-              rewrittenLines.push(`${CF_WORKER_PROXY}?url=${encodeURIComponent(fullSegmentUrl)}`);
-            } else {
-              const encryptedToken = encryptStreamUrl(fullSegmentUrl, referer);
-              rewrittenLines.push(`/api/stream/proxy?d=${encryptedToken}`);
-            }
+            const encryptedToken = encryptStreamUrl(fullSegmentUrl, referer);
+            rewrittenLines.push(`/api/stream/proxy?d=${encryptedToken}`);
           }
         }
       }
@@ -554,35 +552,32 @@ export async function GET(request: NextRequest) {
       return new NextResponse(rewrittenLines.join("\n"), {
         headers: {
           "Content-Type": "application/vnd.apple.mpegurl",
-          "Cache-Control": "public, max-age=3600, s-maxage=3600",
+          "Cache-Control": requestedLang
+            ? "no-store, max-age=0"
+            : "public, max-age=120, s-maxage=120",
           ...CORS_HEADERS,
         },
       });
     }
 
-    // Binary video segments (.ts, .jpg, .mp4) or subtitles (.vtt)
-    const isMpegTs =
-      targetUrl.includes("freecdn") ||
-      targetUrl.includes("nm-cdn") ||
-      targetUrl.includes("/files/") ||
-      targetUrl.endsWith(".ts") ||
-      targetUrl.endsWith(".js") ||
-      (targetUrl.endsWith(".jpg") && targetUrl.includes("/files/"));
-
-    // If an incoming request is for a heavy binary video segment, redirect to Cloudflare Worker
-    // so Vercel does not burn bandwidth or function execution time!
-    if (CF_WORKER_PROXY && isMpegTs) {
-      return NextResponse.redirect(
-        `${CF_WORKER_PROXY}?url=${encodeURIComponent(targetUrl)}`,
-        307
-      );
-    }
-
+    // Binary video segments (.ts, .jpg, .mp4), AES keys (.key), or subtitles (.vtt)
     const headers = new Headers();
+    const isAesKey = targetUrl.includes(".key") || targetUrl.includes("/enc.key");
+    // NetMirror audio segments are named .js and video segments are named .jpg - both are MPEG-TS
+    const isMpegTs =
+      !isAesKey &&
+      (targetUrl.includes("freecdn") ||
+        targetUrl.includes("nm-cdn") ||
+        targetUrl.includes("/files/") ||
+        targetUrl.endsWith(".ts") ||
+        targetUrl.endsWith(".js") ||
+        (targetUrl.endsWith(".jpg") && targetUrl.includes("/files/")));
 
     headers.set(
       "Content-Type",
-      isMpegTs
+      isAesKey
+        ? "application/octet-stream"
+        : isMpegTs
         ? "video/mp2t"
         : targetUrl.endsWith(".vtt")
         ? "text/vtt"

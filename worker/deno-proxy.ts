@@ -49,15 +49,20 @@ Deno.serve(async (req: Request) => {
   let referer = `${parsedTarget.protocol}//${parsedTarget.host}/`;
   let origin = `${parsedTarget.protocol}//${parsedTarget.host}`;
 
-  if (targetHost.includes("net77.cc") || targetHost.includes("net52.cc") || targetHost.includes("mobidetect")) {
+  if (targetHost.includes("net77.cc") || targetHost.includes("net52.cc") || targetHost.includes("net11.cc") || targetHost.includes("mobidetect")) {
+    const nmOrigin = targetHost.includes("net52.cc")
+      ? "https://net52.cc"
+      : targetHost.includes("net11.cc")
+      ? "https://net11.cc"
+      : "https://net52.cc";
     if (targetUrl.includes("post.php") || targetUrl.includes("episodes.php") || targetUrl.includes("playlist.php")) {
-      referer = "https://net77.cc/home";
+      referer = `${nmOrigin}/home`;
     } else {
-      referer = "https://net77.cc/mobile/home?app=1";
+      referer = `${nmOrigin}/mobile/home?app=1`;
     }
-    origin = "https://net77.cc";
+    origin = nmOrigin;
   } else if (targetHost.includes("vixsrc.to")) {
-    referer = "https://vixsrc.to";
+    referer = "https://vixsrc.to/";
     origin = "https://vixsrc.to";
   } else if (targetHost.includes("videodownloader.site")) {
     referer = "https://videodownloader.site/";

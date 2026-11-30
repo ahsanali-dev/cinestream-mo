@@ -1,10 +1,11 @@
 /**
  * CineStream Multi-Source Hybrid Direct & Cloud Stream Extractor Engine
- * Combines Direct HLS Multi-Audio Stream Extraction and Multi-Server Cloud Streams
- * Guaranteed 100% Uptime across Local & Cloud Serverless Environments (Vercel)
+ * Combines Direct HLS Multi-Audio Stream Extraction (VixSrc + NetMirror Audio Fusion),
+ * Direct 1080p MP4 Extraction (MovieBox), and Verified Multi-Server Cloud Embeds.
  */
 
 import { resolveLanguageInfo } from "./languages";
+import { ExtraAudioTrack } from "./stream-crypto";
 
 export interface SubtitleTrack {
   label: string;
@@ -27,13 +28,12 @@ export interface QualityVariant {
   url: string;
 }
 
-import { ExtraAudioTrack } from "./stream-crypto";
-
 export interface StreamData {
   success: boolean;
   title?: string;
   masterPlaylistUrl: string;
   embedUrl?: string;
+  format?: "hls" | "mp4";
   qualities: QualityVariant[];
   subtitles: SubtitleTrack[];
   audioTracks: AudioTrack[];
@@ -43,17 +43,35 @@ export interface StreamData {
   extraAudio?: ExtraAudioTrack[];
 }
 
-// In-memory cache for stream links (3 hour TTL)
+// In-memory caches
 const streamCache = new Map<string, { data: StreamData; expiresAt: number }>();
+const tmdbMetaCache = new Map<
+  string,
+  { title: string; year: string; origLang: string; expiresAt: number }
+>();
 
-// NetMirror Anti-Abuse state & deduplication
+// Anti-abuse & dead-proxy circuit breakers
 let netMirrorCooldownUntil = 0;
+let proxyCooldownUntil = 0;
+
 const netMirrorCache = new Map<string, { data: StreamData | null; expiresAt: number }>();
 const netMirrorInFlight = new Map<string, Promise<StreamData | null>>();
+const vixSrcCache = new Map<string, { data: StreamData | null; expiresAt: number }>();
 const vixSrcInFlight = new Map<string, Promise<StreamData | null>>();
+const movieBoxCache = new Map<string, { data: StreamData | null; expiresAt: number }>();
+const movieBoxInFlight = new Map<string, Promise<StreamData | null>>();
+
+let cachedMovieBoxToken: { token: string; expiresAt: number } | null = null;
+let movieBoxTokenInFlight: Promise<string | null> | null = null;
 
 const DEFAULT_NETMIRROR_BASE = "https://net52.cc";
-const NET27_REFERER = "https://videodownloader.site/";
+const MOVIEBOX_API_BASE = "https://h5-api.aoneroom.com";
+const MOVIEBOX_WEB_BASE = "https://moviebox.ac";
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+const MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36";
 
 export const NETMIRROR_AUTH_TOKEN =
   process.env.NETMIRROR_COOKIE ||
@@ -63,39 +81,62 @@ export const CF_WORKER_PROXY =
   process.env.STREAM_PROXY_URL ||
   process.env.DENO_PROXY_URL ||
   process.env.CLOUDFLARE_WORKER_PROXY_URL ||
-  "https://cinestream-proxy.ahsan-dev98.workers.dev";
+  "";
 
 export function proxifyUrl(targetUrl: string): string {
-  if (!CF_WORKER_PROXY) return targetUrl;
+  if (!CF_WORKER_PROXY || proxyCooldownUntil > Date.now()) return targetUrl;
   return `${CF_WORKER_PROXY}?url=${encodeURIComponent(targetUrl)}`;
 }
 
-let cachedNetMirrorBase: { url: string; expiresAt: number } | null = null;
-
-// Official dynamic mirror discovery endpoints pool extracted from NetMirror Android app
-const MOBIDETECT_POOLS = [
-  "https://mobidetect.art",
-  "https://mobidetects.cc",
-  "https://mobidetect.live",
-  "https://mobidetect.pro",
-  "https://mobidetect.shop",
-  "https://mobidetect.vip",
-  "https://mobidetect.xyz",
-  "https://mobidetects.info",
-  "https://mobidetects.pro",
-  "https://mobidetects.xyz",
-  "https://mobidetects.live",
-  "https://mobidetects.art",
-];
+async function fetchWithOptionalProxy(
+  targetUrl: string,
+  init?: RequestInit,
+): Promise<Response> {
+  try {
+    const directRes = await fetch(targetUrl, init);
+    if (directRes.ok || directRes.status === 404 || directRes.status === 429) {
+      return directRes;
+    }
+    // If proxy is disabled or in cooldown (e.g. 503 USAGE_EXCEEDED / 403), return direct response
+    if (!CF_WORKER_PROXY || proxyCooldownUntil > Date.now()) {
+      return directRes;
+    }
+    try {
+      const proxyRes = await fetch(proxifyUrl(targetUrl), {
+        ...init,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (proxyRes.status === 503 || proxyRes.status === 403) {
+        proxyCooldownUntil = Date.now() + 10 * 60 * 1000;
+        return directRes;
+      }
+      return proxyRes;
+    } catch {
+      proxyCooldownUntil = Date.now() + 5 * 60 * 1000;
+      return directRes;
+    }
+  } catch (directErr) {
+    if (!CF_WORKER_PROXY || proxyCooldownUntil > Date.now()) {
+      throw directErr;
+    }
+    const proxyRes = await fetch(proxifyUrl(targetUrl), {
+      ...init,
+      signal: AbortSignal.timeout(3500),
+    });
+    if (proxyRes.status === 503 || proxyRes.status === 403) {
+      proxyCooldownUntil = Date.now() + 10 * 60 * 1000;
+    }
+    return proxyRes;
+  }
+}
 
 export async function getActiveNetMirrorBase(): Promise<string> {
-  return "https://net52.cc";
+  return DEFAULT_NETMIRROR_BASE;
 }
 
 const VIXSRC_BASE = "https://vixsrc.to";
 const VIXSRC_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "User-Agent": BROWSER_UA,
   Accept: "application/json, text/javascript, */*; q=0.01",
   "Accept-Language": "en-US,en;q=0.9",
   Referer: VIXSRC_BASE,
@@ -112,39 +153,39 @@ export interface ServerOption {
 export const AVAILABLE_SERVERS: ServerOption[] = [
   {
     id: "server1",
-    name: "Server 1 (CineStream Fast HD)",
-    badge: "Fast HD",
-    description: "Ultra-fast unblocked cloud stream with instant loading",
+    name: "Server 1 (CineStream Direct HD)",
+    badge: "Direct HLS",
+    description: "Ad-free direct HLS stream with multi-audio & subtitles",
   },
   {
     id: "server2",
-    name: "Server 2 (MultiEmbed VIP HD)",
-    badge: "MultiEmbed HD",
-    description: "Ultra-reliable VIP streaming server with multi-subtitles",
+    name: "Server 2 (MovieBox Direct 1080p)",
+    badge: "1080p MP4",
+    description: "Direct ad-free 1080p MP4 stream with Hindi & English dubs",
   },
   {
     id: "server3",
-    name: "Server 3 (AutoEmbed Cloud HD)",
-    badge: "Clean HD",
-    description: "Direct cloud backup stream without interruptions",
+    name: "Server 3 (VidLink Cloud HD)",
+    badge: "Cloud HD",
+    description: "Fast modern cloud player with multi-subtitles",
   },
   {
     id: "server4",
-    name: "Server 4 (2Embed Cloud Backup)",
+    name: "Server 4 (VidSrc Cloud HD)",
     badge: "Fast HD",
-    description: "Global cloud stream backup",
+    description: "High-speed cloud backup stream",
   },
   {
     id: "server5",
-    name: "Server 5 (AnyEmbed VIP Backup)",
-    badge: "VIP Stream",
-    description: "Alternative direct unblocked stream",
+    name: "Server 5 (MultiEmbed VIP)",
+    badge: "Backup HD",
+    description: "Global cloud stream backup",
   },
 ];
 
 /**
  * Universal Multi-Server Embed URL Generator
- * Generates verified 1080p cloud stream URLs for each server
+ * Generates verified cloud embed URLs for each server
  */
 export function getEmbedFallbackUrl(
   tmdbId: string,
@@ -155,50 +196,326 @@ export function getEmbedFallbackUrl(
   lang?: string,
 ): string {
   const cleanId = tmdbId.split("-")[0];
-  const wantsHindi = Boolean(
-    lang && (lang.toLowerCase().includes("hin") || lang.toLowerCase() === "hi")
-  );
+  void lang;
 
   switch (serverId) {
     case "server1":
-      // Vidsrc.su (Ultra-fast modern HTML5 player, no block, works for all titles)
+      // VidLink (Fast, 1080p, Subtitles, Clean modern player)
+      return type === "movie"
+        ? `https://vidlink.pro/movie/${cleanId}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`
+        : `https://vidlink.pro/tv/${cleanId}/${season}/${episode}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`;
+
+    case "server2":
+      // VidSrc.su (Ultra-fast modern HTML5 player)
       return type === "movie"
         ? `https://vidsrc.su/embed/movie/${cleanId}`
         : `https://vidsrc.su/embed/tv/${cleanId}/${season}/${episode}`;
 
-    case "server2":
-      // MultiEmbed (Rock-solid unblocked VIP player, fast loading, zero freeze)
+    case "server3":
+      // VidLink Cloud HD
+      return type === "movie"
+        ? `https://vidlink.pro/movie/${cleanId}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`
+        : `https://vidlink.pro/tv/${cleanId}/${season}/${episode}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`;
+
+    case "server4":
+      // VidFast Cloud HD
+      return type === "movie"
+        ? `https://vidfast.pro/movie/${cleanId}`
+        : `https://vidfast.pro/tv/${cleanId}/${season}/${episode}`;
+
+    case "server5":
+      // MultiEmbed VIP Backup
       return type === "movie"
         ? `https://multiembed.mov/?video_id=${cleanId}&tmdb=1`
         : `https://multiembed.mov/?video_id=${cleanId}&tmdb=1&s=${season}&e=${episode}`;
 
-    case "server3":
-      // AutoEmbed (Direct clean cloud stream)
-      return type === "movie"
-        ? `https://autoembed.co/movie/tmdb/${cleanId}`
-        : `https://autoembed.co/tv/tmdb/${cleanId}-${season}-${episode}`;
-
-    case "server4":
-      // 2Embed (Reliable high-speed stream)
-      return type === "movie"
-        ? `https://www.2embed.cc/embed/${cleanId}`
-        : `https://www.2embed.cc/embedtv/${cleanId}&s=${season}&e=${episode}`;
-
-    case "server5":
-      // AnyEmbed / SmashyStream
-      return type === "movie"
-        ? `https://anyembed.xyz/embed/tmdb-movie-${cleanId}`
-        : `https://anyembed.xyz/embed/tmdb-tv-${cleanId}/${season}/${episode}`;
-
     default:
       return type === "movie"
-        ? `https://vidsrc.su/embed/movie/${cleanId}`
-        : `https://vidsrc.su/embed/tv/${cleanId}/${season}/${episode}`;
+        ? `https://vidlink.pro/movie/${cleanId}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`
+        : `https://vidlink.pro/tv/${cleanId}/${season}/${episode}?primaryColor=ff6a00&secondaryColor=111115&iconColor=ffffff&autoplay=true`;
   }
 }
 
 /**
- * Strategy 1: Real NetMirror Multi-Language Engine (Searches NetMirror by Title & resolves real HLS M3U8)
+ * Shared cached TMDB metadata lookup (title, year, original_language)
+ */
+async function getTmdbMeta(
+  tmdbId: string,
+  type: "movie" | "tv",
+): Promise<{ title: string; year: string; origLang: string } | null> {
+  const key = `${type}_${tmdbId}`;
+  const cached = tmdbMetaCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { title: cached.title, year: cached.year, origLang: cached.origLang };
+  }
+
+  try {
+    const tmdbKey =
+      process.env.NEXT_PUBLIC_TMDB_API_KEY || "5245a1d2be9af4eb9394a1546fbe5de3";
+    const tmdbUrl = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${tmdbKey}`;
+    const tmdbRes = await fetch(tmdbUrl, { signal: AbortSignal.timeout(5000) });
+    if (!tmdbRes.ok) return null;
+    const data = await tmdbRes.json();
+    const title = data.title || data.name || "";
+    const date = data.release_date || data.first_air_date || "";
+    const year = date ? date.split("-")[0] : "";
+    const origLang = data.original_language || "en";
+    if (!title) return null;
+
+    tmdbMetaCache.set(key, {
+      title,
+      year,
+      origLang,
+      expiresAt: Date.now() + 6 * 60 * 60 * 1000,
+    });
+    return { title, year, origLang };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mints and caches a live MovieBox session token from the official gateway
+ */
+async function getMovieBoxToken(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh && cachedMovieBoxToken && cachedMovieBoxToken.expiresAt > Date.now()) {
+    return cachedMovieBoxToken.token;
+  }
+  if (!forceRefresh && movieBoxTokenInFlight) {
+    return movieBoxTokenInFlight;
+  }
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const res = await fetch(`${MOVIEBOX_API_BASE}/wefeed-h5api-bff/home`, {
+        headers: {
+          "User-Agent": MOBILE_UA,
+          "Content-Type": "application/json",
+          Referer: `${MOVIEBOX_WEB_BASE}/`,
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+
+      const xUser = res.headers.get("x-user") || res.headers.get("X-User");
+      if (!xUser) return null;
+      const parsed = JSON.parse(xUser);
+      if (parsed && typeof parsed.token === "string" && parsed.token.length > 30) {
+        cachedMovieBoxToken = {
+          token: parsed.token,
+          expiresAt: Date.now() + 45 * 60 * 1000,
+        };
+        return parsed.token;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      movieBoxTokenInFlight = null;
+    }
+  })();
+
+  movieBoxTokenInFlight = task;
+  return task;
+}
+
+/**
+ * Strategy 1: MovieBox Direct 1080p MP4 Extractor
+ * Supports Hollywood, TV Series, Bollywood, and Hindi Dubbed content in 1080p/720p/480p MP4.
+ */
+async function extractMovieBoxStream(
+  tmdbId: string,
+  type: "movie" | "tv",
+  season: number,
+  episode: number,
+  lang?: string,
+): Promise<StreamData | null> {
+  const wantsHindi = Boolean(
+    lang && (lang.toLowerCase().includes("hin") || lang.toLowerCase() === "hi"),
+  );
+  const cacheKey = `mb_${type}_${tmdbId}_${season}_${episode}_${wantsHindi ? "hin" : "def"}`;
+  const cached = movieBoxCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const inFlight = movieBoxInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const task = (async (): Promise<StreamData | null> => {
+    try {
+      const [meta, initialToken] = await Promise.all([
+        getTmdbMeta(tmdbId, type),
+        getMovieBoxToken(false),
+      ]);
+      if (!meta || !meta.title || !initialToken) return null;
+
+      let token = initialToken;
+      const buildHeaders = (tok: string, referer = `${MOVIEBOX_WEB_BASE}/`) => ({
+        "User-Agent": MOBILE_UA,
+        "Content-Type": "application/json",
+        "X-No-High-Risk-Restrict": "1",
+        "x-auth-token": tok,
+        Authorization: `Bearer ${tok}`,
+        Cookie: `token=${tok};`,
+        Referer: referer,
+      });
+
+      const searchKeyword = wantsHindi ? `${meta.title} Hindi` : meta.title;
+      const doSearch = async (keyword: string) => {
+        const res = await fetch(`${MOVIEBOX_API_BASE}/wefeed-h5api-bff/subject/search`, {
+          method: "POST",
+          headers: buildHeaders(token),
+          body: JSON.stringify({
+            keyword,
+            page: 1,
+            perPage: 10,
+            subjectType: type === "movie" ? 1 : 2,
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) return [];
+        const json = await res.json().catch(() => null);
+        return Array.isArray(json?.data?.items) ? json.data.items : [];
+      };
+
+      let items = await doSearch(searchKeyword);
+      if (items.length === 0 && wantsHindi) {
+        items = await doSearch(meta.title);
+      }
+      if (items.length === 0) return null;
+
+      const normTitle = meta.title.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const isOriginalHindi = meta.origLang === "hi" || meta.origLang === "hin";
+
+      // Score candidates so we pick the exact movie/show and desired audio language
+      const scored = items
+        .map((item: any) => {
+          const rawTitle = String(item.title || "");
+          const isHindiTagged = /\[hindi\]|\(hindi\)|\bhindi\b/i.test(rawTitle);
+          const stripped = rawTitle
+            .replace(/\[[^\]]*\]/g, "")
+            .replace(/\bs\d+\s*[-–]\s*s\d+\b/gi, "")
+            .replace(/\bseason\s*\d+\b/gi, "")
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, "");
+
+          let score = 0;
+          if (stripped === normTitle) score += 100;
+          else if (stripped.startsWith(normTitle) || normTitle.startsWith(stripped)) score += 60;
+          else if (stripped.includes(normTitle)) score += 30;
+          else return { item, score: -1, isHindiTagged };
+
+          if (meta.year && typeof item.releaseDate === "string" && item.releaseDate.startsWith(meta.year)) {
+            score += 25;
+          }
+
+          if (wantsHindi || isOriginalHindi) {
+            if (isHindiTagged) score += 40;
+          } else {
+            if (isHindiTagged) score -= 35;
+            else score += 20;
+          }
+
+          return { item, score, isHindiTagged };
+        })
+        .filter((x: any) => x.score >= 30)
+        .sort((a: any, b: any) => b.score - a.score);
+
+      const best = scored[0];
+      if (!best?.item?.subjectId) return null;
+
+      const subject = best.item;
+      const se = type === "tv" ? season : 0;
+      const ep = type === "tv" ? episode : 0;
+      const detailReferer = `${MOVIEBOX_WEB_BASE}/movies/${subject.detailPath || ""}?id=${subject.subjectId}`;
+
+      const fetchPlay = async (tok: string) => {
+        const playUrl = `${MOVIEBOX_API_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subject.subjectId}&se=${se}&ep=${ep}`;
+        const r = await fetch(playUrl, {
+          headers: buildHeaders(tok, detailReferer),
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!r.ok) return null;
+        return r.json().catch(() => null);
+      };
+
+      let playJson = await fetchPlay(token);
+      if (playJson?.data?.limited === true || !playJson?.data?.streams?.length) {
+        // Retry once with a freshly minted token
+        const fresh = await getMovieBoxToken(true);
+        if (fresh) {
+          token = fresh;
+          playJson = await fetchPlay(token);
+        }
+      }
+
+      const rawStreams: any[] = Array.isArray(playJson?.data?.streams)
+        ? playJson.data.streams
+        : [];
+      if (rawStreams.length === 0) return null;
+
+      const qualities: QualityVariant[] = rawStreams
+        .filter((s) => typeof s.url === "string" && s.url.startsWith("http"))
+        .map((s) => {
+          const resNum = parseInt(String(s.resolutions || "720"), 10) || 720;
+          return {
+            quality: `${resNum}p`,
+            resolution: `${resNum}p`,
+            bandwidth:
+              resNum >= 1080 ? 5000000 : resNum >= 720 ? 2800000 : resNum >= 480 ? 1400000 : 800000,
+            url: s.url,
+          };
+        })
+        .sort((a, b) => parseInt(b.resolution, 10) - parseInt(a.resolution, 10));
+
+      if (qualities.length === 0) return null;
+
+      const primary = qualities[0];
+      const detectedHindi = best.isHindiTagged || isOriginalHindi;
+      const audioLangInfo = detectedHindi
+        ? { name: "Hindi", code: "HIN" }
+        : resolveLanguageInfo(meta.origLang, meta.origLang);
+
+      const result: StreamData = {
+        success: true,
+        title: meta.title,
+        masterPlaylistUrl: primary.url,
+        format: primary.url.includes(".m3u8") ? "hls" : "mp4",
+        qualities,
+        subtitles: [],
+        audioTracks: [
+          {
+            label: audioLangInfo.name,
+            lang: audioLangInfo.code,
+            default: true,
+          },
+        ],
+        provider: detectedHindi
+          ? "MovieBox Direct HD (Hindi)"
+          : "MovieBox Direct 1080p",
+        referer: `${MOVIEBOX_WEB_BASE}/`,
+      };
+
+      movieBoxCache.set(cacheKey, {
+        data: result,
+        expiresAt: Date.now() + 20 * 60 * 1000,
+      });
+
+      return result;
+    } catch (err) {
+      console.warn("[MovieBox] Stream extraction warning:", err);
+      return null;
+    } finally {
+      movieBoxInFlight.delete(cacheKey);
+    }
+  })();
+
+  movieBoxInFlight.set(cacheKey, task);
+  return task;
+}
+
+/**
+ * Strategy 2: Real NetMirror Multi-Language Engine (Searches NetMirror by Title & resolves HLS M3U8 + Audio Dubs)
  */
 async function extractNetMirrorEmbed(
   tmdbId: string,
@@ -207,10 +524,8 @@ async function extractNetMirrorEmbed(
   episode: number,
   lang?: string,
 ): Promise<StreamData | null> {
-  // If NetMirror anti-abuse was triggered, respect cooldown to let rate limiter clear
+  void lang;
   if (netMirrorCooldownUntil > Date.now()) {
-    const remainingMins = Math.ceil((netMirrorCooldownUntil - Date.now()) / 60000);
-    console.warn(`[NetMirror] In anti-abuse cooldown for another ${remainingMins}m, bypassing to Server 1`);
     return null;
   }
 
@@ -228,49 +543,32 @@ async function extractNetMirrorEmbed(
   const task = (async (): Promise<StreamData | null> => {
     try {
       const netMirrorBase = await getActiveNetMirrorBase();
-
-      // 1. Get official TMDB title & runtime
-      let title = "";
-      try {
-        const tmdbKey = process.env.NEXT_PUBLIC_TMDB_API_KEY || "5245a1d2be9af4eb9394a1546fbe5de3";
-        const tmdbUrl = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${tmdbKey}`;
-        const tmdbRes = await fetch(tmdbUrl, { signal: AbortSignal.timeout(5000) });
-        if (tmdbRes.ok) {
-          const tmdbData = await tmdbRes.json();
-          title = tmdbData.title || tmdbData.name || "";
-        }
-      } catch {}
-
+      const meta = await getTmdbMeta(tmdbId, type);
+      const title = meta?.title || "";
       if (!title) return null;
 
-      const fetchNM = async (u: string, init?: RequestInit) => {
-        try {
-          const directRes = await fetch(u, init);
-          if (directRes.ok) return directRes;
-        } catch {}
-        const proxied = proxifyUrl(u);
-        return fetch(proxied, init);
-      };
-
-      // 2. Search NetMirror for the title
+      // Search NetMirror for the title
       const searchUrl = `${netMirrorBase}/search.php?s=${encodeURIComponent(title)}`;
-      const searchRes = await fetchNM(searchUrl, {
+      const searchRes = await fetchWithOptionalProxy(searchUrl, {
         headers: {
-          "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+          "User-Agent": MOBILE_UA,
           Referer: `${netMirrorBase}/mobile/home?app=1`,
         },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(4500),
       });
 
       if (searchRes.status === 429) {
-        console.warn("[NetMirror] Search returned 429 Too Many Requests. Cooling down for 15m.");
         netMirrorCooldownUntil = Date.now() + 15 * 60 * 1000;
         return null;
       }
       if (!searchRes.ok) return null;
 
       const searchData = await searchRes.json().catch(() => null);
-      if (!searchData || !Array.isArray(searchData.searchResult) || searchData.searchResult.length === 0) {
+      if (
+        !searchData ||
+        !Array.isArray(searchData.searchResult) ||
+        searchData.searchResult.length === 0
+      ) {
         return null;
       }
 
@@ -283,7 +581,6 @@ async function extractNetMirrorEmbed(
       });
 
       if (!match || !match.id) {
-        console.warn(`[NetMirror] No exact title match found for "${title}"`);
         return null;
       }
 
@@ -291,16 +588,18 @@ async function extractNetMirrorEmbed(
       if (type === "tv") {
         try {
           const authHeaders = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Cookie": `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
-            "Referer": `${netMirrorBase}/home`,
+            "User-Agent": BROWSER_UA,
+            Cookie: `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
+            Referer: `${netMirrorBase}/home`,
           };
 
-          // Step 1: Query post.php to resolve real season container ID
-          const postRes = await fetchNM(`${netMirrorBase}/post.php?id=${match.id}`, {
-            headers: authHeaders,
-            signal: AbortSignal.timeout(4000),
-          });
+          const postRes = await fetchWithOptionalProxy(
+            `${netMirrorBase}/post.php?id=${match.id}`,
+            {
+              headers: authHeaders,
+              signal: AbortSignal.timeout(4500),
+            },
+          );
 
           if (postRes.ok) {
             const postData = await postRes.json().catch(() => null);
@@ -311,11 +610,13 @@ async function extractNetMirrorEmbed(
               const seasonId = matchedSeason?.id;
 
               if (seasonId) {
-                // Step 2: Query episodes.php with Season ID to get episode IDs
-                const epRes = await fetchNM(`${netMirrorBase}/episodes.php?s=${seasonId}`, {
-                  headers: authHeaders,
-                  signal: AbortSignal.timeout(4000),
-                });
+                const epRes = await fetchWithOptionalProxy(
+                  `${netMirrorBase}/episodes.php?s=${seasonId}`,
+                  {
+                    headers: authHeaders,
+                    signal: AbortSignal.timeout(4500),
+                  },
+                );
 
                 if (epRes.ok) {
                   const epData = await epRes.json().catch(() => null);
@@ -336,56 +637,65 @@ async function extractNetMirrorEmbed(
         }
       }
 
-      // 3. Fetch Playlist from NetMirror
-      const plRes = await fetchNM(`${netMirrorBase}/playlist.php?id=${targetNetId}`, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          Cookie: `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
-          Referer: `${netMirrorBase}/home`,
+      // Fetch Playlist from NetMirror
+      const plRes = await fetchWithOptionalProxy(
+        `${netMirrorBase}/playlist.php?id=${targetNetId}`,
+        {
+          headers: {
+            "User-Agent": BROWSER_UA,
+            Cookie: `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
+            Referer: `${netMirrorBase}/home`,
+          },
+          signal: AbortSignal.timeout(4500),
         },
-        signal: AbortSignal.timeout(4000),
-      });
+      );
 
       if (plRes.status === 429) {
-        console.warn("[NetMirror] Playlist returned 429 Too Many Requests. Cooling down for 15m.");
         netMirrorCooldownUntil = Date.now() + 15 * 60 * 1000;
         return null;
       }
       if (!plRes.ok) return null;
 
       const plData = await plRes.json().catch(() => null);
-      if (!plData || !Array.isArray(plData) || !plData[0] || !Array.isArray(plData[0].sources) || plData[0].sources.length === 0) {
+      if (
+        !plData ||
+        !Array.isArray(plData) ||
+        !plData[0] ||
+        !Array.isArray(plData[0].sources) ||
+        plData[0].sources.length === 0
+      ) {
         return null;
       }
 
-      const primarySource = plData[0].sources.find((s: any) => s.label === "Full HD") || plData[0].sources[0];
+      const primarySource =
+        plData[0].sources.find((s: any) => s.label === "Full HD") ||
+        plData[0].sources[0];
       if (!primarySource || !primarySource.file) return null;
 
       const masterPlaylistUrl = primarySource.file.startsWith("http")
         ? primarySource.file
         : `${netMirrorBase}${primarySource.file}`;
 
-      // 4. Fetch M3U8 manifest to discover genuine audio tracks & inspect child stream for anti-abuse bumper
-      const manifestRes = await fetchNM(masterPlaylistUrl, {
+      // Fetch M3U8 manifest to discover genuine audio tracks & inspect child stream for anti-abuse bumper
+      const manifestRes = await fetchWithOptionalProxy(masterPlaylistUrl, {
         headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          "User-Agent": BROWSER_UA,
           Cookie: `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
           Referer: `${netMirrorBase}/home`,
         },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(4500),
       });
 
       if (manifestRes.status === 429) {
-        console.warn("[NetMirror] Manifest returned 429. Cooling down for 15m.");
         netMirrorCooldownUntil = Date.now() + 15 * 60 * 1000;
         return null;
       }
       if (!manifestRes.ok) return null;
 
       const manifestText = await manifestRes.text();
+      if (!manifestText.includes("#EXTM3U")) return null;
       const lines = manifestText.split("\n");
 
-      // Check child stream duration to detect NetMirror's 10-minute "Too Many Requests / STOP Abuse" video bumper
       let firstStreamUrl = "";
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].includes("#EXT-X-STREAM-INF")) {
@@ -394,15 +704,19 @@ async function extractNetMirrorEmbed(
         }
       }
 
-      let isAbuseVideo = Boolean(firstStreamUrl && firstStreamUrl.includes("220884"));
-      if (firstStreamUrl) {
+      let isAbuseVideo = Boolean(
+        masterPlaylistUrl.includes("in=unknown") ||
+          (firstStreamUrl && firstStreamUrl.includes("220884")),
+      );
+
+      if (!isAbuseVideo && firstStreamUrl) {
         const fullChildUrl = firstStreamUrl.startsWith("http")
           ? firstStreamUrl
           : new URL(firstStreamUrl, masterPlaylistUrl).href;
         try {
-          const childRes = await fetchNM(fullChildUrl, {
+          const childRes = await fetchWithOptionalProxy(fullChildUrl, {
             headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "User-Agent": BROWSER_UA,
               Cookie: `t_hash_p=${NETMIRROR_AUTH_TOKEN}`,
               Referer: `${netMirrorBase}/home`,
             },
@@ -420,7 +734,6 @@ async function extractNetMirrorEmbed(
               }
             }
 
-            // NetMirror abuse video signature: exactly ~599.73s (10 mins) with ~60 segments
             const isAbuseBumper =
               (segCount > 0 && Math.abs(totalDur - 599.73) < 20) ||
               (segCount > 0 && segCount <= 65 && totalDur >= 590 && totalDur <= 610) ||
@@ -428,14 +741,9 @@ async function extractNetMirrorEmbed(
 
             if (isAbuseBumper) {
               isAbuseVideo = true;
-              console.warn(
-                `[NetMirror] Video stream is rate-limit bumper (${totalDur.toFixed(1)}s). Preserving genuine audio dubs.`
-              );
             }
           }
-        } catch (childErr) {
-          console.warn("[NetMirror] Child playlist inspection warning:", childErr);
-        }
+        } catch {}
       }
 
       const audioTracks: AudioTrack[] = [];
@@ -443,7 +751,8 @@ async function extractNetMirrorEmbed(
 
       for (const line of lines) {
         if (line.includes("TYPE=AUDIO")) {
-          const rawLang = line.match(/LANGUAGE=["']?([^"',\s]+)["']?/i)?.[1] || "und";
+          const rawLang =
+            line.match(/LANGUAGE=["']?([^"',\s]+)["']?/i)?.[1] || "und";
           const rawLabel = line.match(/NAME=["']([^"']+)["']/i)?.[1] || "Audio";
           const uri = line.match(/URI=["']([^"']+)["']/i)?.[1];
           const info = resolveLanguageInfo(rawLang, rawLabel);
@@ -470,14 +779,25 @@ async function extractNetMirrorEmbed(
         success: true,
         title,
         masterPlaylistUrl,
+        format: "hls",
         isAbuseVideo,
         qualities: [
-          { quality: "1080p", resolution: "1080p", bandwidth: 4500000, url: masterPlaylistUrl },
-          { quality: "720p", resolution: "720p", bandwidth: 2500000, url: masterPlaylistUrl },
+          {
+            quality: "1080p",
+            resolution: "1080p",
+            bandwidth: 4500000,
+            url: masterPlaylistUrl,
+          },
+          {
+            quality: "720p",
+            resolution: "720p",
+            bandwidth: 2500000,
+            url: masterPlaylistUrl,
+          },
         ],
         subtitles,
-        audioTracks: audioTracks,
-        provider: "Ultra Cloud HD (Server 2)",
+        audioTracks,
+        provider: "NetMirror Multi-Audio HD",
         referer: `${netMirrorBase}/`,
       };
 
@@ -488,7 +808,7 @@ async function extractNetMirrorEmbed(
 
       return streamResult;
     } catch (error) {
-      console.error("NetMirror stream extraction error:", error);
+      console.warn("[NetMirror] Stream extraction warning:", error);
       return null;
     } finally {
       netMirrorInFlight.delete(cacheKey);
@@ -500,7 +820,8 @@ async function extractNetMirrorEmbed(
 }
 
 /**
- * Strategy 2: VixSrc Direct HLS Extractor
+ * Strategy 3: VixSrc Direct HLS Extractor
+ * Respects window.canPlayFHD to avoid 403 Forbidden on &h=1 and uses clean Referer headers.
  */
 async function extractVixSrcHLS(
   tmdbId: string,
@@ -510,20 +831,16 @@ async function extractVixSrcHLS(
   lang?: string,
 ): Promise<StreamData | null> {
   const vixCacheKey = `vix_${type}_${tmdbId}_${season}_${episode}_${lang || "all"}`;
+  const cached = vixSrcCache.get(vixCacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
   const inFlight = vixSrcInFlight.get(vixCacheKey);
   if (inFlight) return inFlight;
 
   const task = (async (): Promise<StreamData | null> => {
     try {
-      const fetchVix = async (u: string, init?: RequestInit) => {
-        try {
-          const directRes = await fetch(u, init);
-          if (directRes.ok) return directRes;
-        } catch {}
-        const proxied = proxifyUrl(u);
-        return fetch(proxied, init);
-      };
-
       const langParam = lang
         ? `?lang=${encodeURIComponent(lang.toLowerCase().slice(0, 2))}`
         : "";
@@ -532,9 +849,9 @@ async function extractVixSrcHLS(
           ? `${VIXSRC_BASE}/api/movie/${tmdbId}${langParam}`
           : `${VIXSRC_BASE}/api/tv/${tmdbId}/${season}/${episode}${langParam}`;
 
-      let apiRes = await fetchVix(apiUrl, {
+      let apiRes = await fetchWithOptionalProxy(apiUrl, {
         headers: VIXSRC_HEADERS,
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(5000),
       });
 
       let apiData = apiRes.ok ? await apiRes.json().catch(() => null) : null;
@@ -544,9 +861,9 @@ async function extractVixSrcHLS(
           type === "movie"
             ? `${VIXSRC_BASE}/api/movie/${tmdbId}`
             : `${VIXSRC_BASE}/api/tv/${tmdbId}/${season}/${episode}`;
-        apiRes = await fetchVix(apiUrl, {
+        apiRes = await fetchWithOptionalProxy(apiUrl, {
           headers: VIXSRC_HEADERS,
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(5000),
         });
         apiData = apiRes.ok ? await apiRes.json().catch(() => null) : null;
       }
@@ -554,13 +871,15 @@ async function extractVixSrcHLS(
       if (!apiData || !apiData.src) return null;
 
       const embedUrl = `${VIXSRC_BASE}${apiData.src}`;
-      const embedRes = await fetchVix(embedUrl, {
+      const embedRes = await fetchWithOptionalProxy(embedUrl, {
         headers: {
-          ...VIXSRC_HEADERS,
+          "User-Agent": BROWSER_UA,
           Accept:
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          Referer: `${VIXSRC_BASE}/`,
         },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(5000),
       });
 
       if (!embedRes.ok) return null;
@@ -569,6 +888,7 @@ async function extractVixSrcHLS(
       const tokenMatch = html.match(/token["']\s*:\s*["']([^"']+)/);
       const expiresMatch = html.match(/expires["']\s*:\s*["']([^"']+)/);
       const playlistMatch = html.match(/url\s*:\s*["']([^"']+)/);
+      const canPlayFHD = /canPlayFHD\s*=\s*true/i.test(html);
 
       const token = tokenMatch?.[1];
       const expires = expiresMatch?.[1];
@@ -577,18 +897,33 @@ async function extractVixSrcHLS(
       if (!token || !expires || !playlistUrl) return null;
 
       const sep = playlistUrl.includes("?") ? "&" : "?";
-      const masterPlaylistUrl = `${playlistUrl}${sep}token=${token}&expires=${expires}&h=1`;
+      const basePlaylistUrl = `${playlistUrl}${sep}token=${token}&expires=${expires}`;
+      let masterPlaylistUrl = canPlayFHD ? `${basePlaylistUrl}&h=1` : basePlaylistUrl;
 
-      const playlistRes = await fetchVix(masterPlaylistUrl, {
-        headers: {
-          ...VIXSRC_HEADERS,
-          Referer: apiUrl,
-        },
-        signal: AbortSignal.timeout(4000),
+      const playlistHeaders = {
+        "User-Agent": BROWSER_UA,
+        Accept: "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        Referer: `${VIXSRC_BASE}/`,
+      };
+
+      let playlistRes = await fetchWithOptionalProxy(masterPlaylistUrl, {
+        headers: playlistHeaders,
+        signal: AbortSignal.timeout(5000),
       });
+
+      // Automatic fallback if FHD (&h=1) is rejected with 403
+      if (!playlistRes.ok && masterPlaylistUrl.includes("&h=1")) {
+        masterPlaylistUrl = basePlaylistUrl;
+        playlistRes = await fetchWithOptionalProxy(masterPlaylistUrl, {
+          headers: playlistHeaders,
+          signal: AbortSignal.timeout(5000),
+        });
+      }
 
       if (!playlistRes.ok) return null;
       const manifestText = await playlistRes.text();
+      if (!manifestText.includes("#EXTM3U")) return null;
 
       const subtitles: SubtitleTrack[] = [];
       const audioTracks: AudioTrack[] = [];
@@ -622,10 +957,10 @@ async function extractVixSrcHLS(
           const info = resolveLanguageInfo(rawLang, rawLabel);
           if (uri) {
             subtitles.push({
-              label: info.name,
+              label: rawLabel || info.name,
               lang: info.code,
               url: uri,
-              format: "vtt",
+              format: uri.includes("/playlist") || uri.includes(".m3u8") ? "hls" : "vtt",
             });
           }
         }
@@ -646,15 +981,23 @@ async function extractVixSrcHLS(
         });
       }
 
-      return {
+      const result: StreamData = {
         success: true,
         masterPlaylistUrl,
+        format: "hls",
         qualities,
         subtitles,
         audioTracks,
         provider: "CineStream Cloud Direct (VixSrc)",
-        referer: apiUrl,
+        referer: `${VIXSRC_BASE}/`,
       };
+
+      vixSrcCache.set(vixCacheKey, {
+        data: result,
+        expiresAt: Date.now() + 30 * 60 * 1000,
+      });
+
+      return result;
     } catch {
       return null;
     } finally {
@@ -677,7 +1020,6 @@ export interface ServerLanguageItem {
   isDefault?: boolean;
 }
 
-// In-memory cache for aggregated multi-server languages
 const languagesCache = new Map<
   string,
   { data: ServerLanguageItem[]; expiresAt: number }
@@ -700,15 +1042,15 @@ export async function probeAllServerLanguages(
     return cached.data;
   }
 
-  // Probe VixSrc and NetMirror in parallel (bypassing NetMirror if in anti-abuse cooldown)
-  const probeTasks: [Promise<StreamData | null>, Promise<StreamData | null>] = [
+  const probeTasks = [
     extractVixSrcHLS(tmdbId, type, season, episode),
     netMirrorCooldownUntil > Date.now()
       ? Promise.resolve(null)
       : extractNetMirrorEmbed(tmdbId, type, season, episode),
-  ];
+    extractMovieBoxStream(tmdbId, type, season, episode, "Hindi"),
+  ] as const;
 
-  const [vixRes, netMirrorRes] = await Promise.allSettled(probeTasks);
+  const [vixRes, netMirrorRes, movieBoxHinRes] = await Promise.allSettled(probeTasks);
 
   const aggregated: ServerLanguageItem[] = [];
   const seenKeys = new Set<string>();
@@ -724,7 +1066,7 @@ export async function probeAllServerLanguages(
 
   const defaultOrigInfo = resolveLanguageInfo(origLang, origLang);
 
-  // 1. Primary: VixSrc Genuine Audio Tracks (Server 1 - CineStream Ultra Fast HD)
+  // 1. Primary: VixSrc Genuine Audio Tracks (Server 1)
   if (
     vixRes.status === "fulfilled" &&
     vixRes.value &&
@@ -738,8 +1080,8 @@ export async function probeAllServerLanguages(
         name: info.name,
         code: info.code,
         serverId: "server1",
-        serverName: "Server 1 (CineStream Ultra Fast HD)",
-        serverBadge: "1080p Ultra HD",
+        serverName: "Server 1 (CineStream Direct HD)",
+        serverBadge: "Direct HLS",
         provider: "CineStream Cloud Direct (VixSrc)",
         isDefault: false,
       });
@@ -761,15 +1103,31 @@ export async function probeAllServerLanguages(
         name: info.name,
         code: info.code,
         serverId: "server1",
-        serverName: "Server 1 (CineStream Ultra Fast HD)",
+        serverName: "Server 1 (CineStream Direct HD)",
         serverBadge: info.code === "HIN" ? "Hindi Dubbed HD" : "Multi-Audio HD",
-        provider: "Ultra Cloud HD (Server 2)",
+        provider: "NetMirror Audio Fusion",
         isDefault: false,
       });
     }
   }
 
-
+  // 3. MovieBox Hindi Dubbed Track (Server 2)
+  if (
+    movieBoxHinRes.status === "fulfilled" &&
+    movieBoxHinRes.value &&
+    movieBoxHinRes.value.audioTracks.some((t) => t.lang.toUpperCase() === "HIN")
+  ) {
+    addTrack({
+      id: `mb_hin_${aggregated.length}`,
+      name: "Hindi",
+      code: "HIN",
+      serverId: "server2",
+      serverName: "Server 2 (MovieBox Direct 1080p)",
+      serverBadge: "Hindi Dubbed",
+      provider: "MovieBox Direct HD",
+      isDefault: false,
+    });
+  }
 
   // Genuine Original Hindi audio handling (e.g. Bollywood/Indian content)
   const isOriginalHindi = origLang === "hi" || origLang === "hin";
@@ -778,10 +1136,10 @@ export async function probeAllServerLanguages(
       id: "orig_hin_def",
       name: "Hindi",
       code: "HIN",
-      serverId: "server1",
-      serverName: "Server 1 (CineStream Fast HD)",
+      serverId: "server2",
+      serverName: "Server 2 (MovieBox Direct 1080p)",
       serverBadge: "Original Audio",
-      provider: "CineStream Cloud Direct",
+      provider: "MovieBox Direct HD",
       isDefault: true,
     });
   }
@@ -793,8 +1151,8 @@ export async function probeAllServerLanguages(
       name: "English",
       code: "ENG",
       serverId: "server1",
-      serverName: "Server 1 (CineStream Fast HD)",
-      serverBadge: "Fast HD",
+      serverName: "Server 1 (CineStream Direct HD)",
+      serverBadge: "Direct HD",
       provider: "CineStream Cloud Direct",
       isDefault: !isOriginalHindi,
     });
@@ -812,14 +1170,13 @@ export async function probeAllServerLanguages(
       name: defaultOrigInfo.name,
       code: defaultOrigInfo.code,
       serverId: "server1",
-      serverName: "Server 1 (CineStream Fast HD)",
+      serverName: "Server 1 (CineStream Direct HD)",
       serverBadge: "Original Audio",
       provider: "CineStream Cloud Direct",
       isDefault: true,
     });
   }
 
-  // Set default language based on movie's original language or English
   let hasDefaultSet = false;
   for (const item of aggregated) {
     if (isOriginalHindi && item.code === "HIN") {
@@ -836,7 +1193,6 @@ export async function probeAllServerLanguages(
     aggregated[0].isDefault = true;
   }
 
-  // Sort: English and original at top, then alphabetical
   aggregated.sort((a, b) => {
     const aEng = a.name.toLowerCase().startsWith("english");
     const bEng = b.name.toLowerCase().startsWith("english");
@@ -853,7 +1209,6 @@ export async function probeAllServerLanguages(
   return aggregated;
 }
 
-// In-memory cache for available verified servers per title
 const availableServersCache = new Map<
   string,
   { data: ServerOption[]; expiresAt: number }
@@ -861,8 +1216,7 @@ const availableServersCache = new Map<
 
 /**
  * Smart Multi-Server Availability Prober
- * Verifies which servers ACTUALLY have playable streams for a specific title.
- * Excludes any server where media is missing or rate-limited.
+ * Verifies which direct and cloud servers are reachable for a specific title.
  */
 export async function probeAvailableServers(
   tmdbId: string,
@@ -878,79 +1232,115 @@ export async function probeAvailableServers(
 
   const cleanId = tmdbId.split("-")[0];
 
-  const [vixRes, multiembedRes, autoembedRes, twoembedRes] = await Promise.allSettled([
-    extractVixSrcHLS(cleanId, type, season, episode),
-    fetch(
-      type === "movie"
-        ? `https://multiembed.mov/?video_id=${cleanId}&tmdb=1`
-        : `https://multiembed.mov/?video_id=${cleanId}&tmdb=1&s=${season}&e=${episode}`,
-      { method: "HEAD", headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(2500) }
-    ),
-    fetch(
-      type === "movie"
-        ? `https://autoembed.co/movie/tmdb/${cleanId}`
-        : `https://autoembed.co/tv/tmdb/${cleanId}-${season}-${episode}`,
-      { method: "HEAD", headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(2500) }
-    ),
-    fetch(
-      type === "movie"
-        ? `https://www.2embed.cc/embed/${cleanId}`
-        : `https://www.2embed.cc/embedtv/${cleanId}&s=${season}&e=${episode}`,
-      { method: "HEAD", headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(2500) }
-    ),
-  ]);
+  const [vixRes, mbRes, vidlinkRes, vidfastRes, multiembedRes] =
+    await Promise.allSettled([
+      extractVixSrcHLS(cleanId, type, season, episode),
+      extractMovieBoxStream(cleanId, type, season, episode),
+      fetch(
+        type === "movie"
+          ? `https://vidlink.pro/movie/${cleanId}`
+          : `https://vidlink.pro/tv/${cleanId}/${season}/${episode}`,
+        {
+          method: "HEAD",
+          headers: { "User-Agent": BROWSER_UA },
+          signal: AbortSignal.timeout(2500),
+        },
+      ),
+      fetch(
+        type === "movie"
+          ? `https://vidfast.pro/movie/${cleanId}`
+          : `https://vidfast.pro/tv/${cleanId}/${season}/${episode}`,
+        {
+          method: "HEAD",
+          headers: { "User-Agent": BROWSER_UA },
+          signal: AbortSignal.timeout(2500),
+        },
+      ),
+      fetch(
+        type === "movie"
+          ? `https://multiembed.mov/?video_id=${cleanId}&tmdb=1`
+          : `https://multiembed.mov/?video_id=${cleanId}&tmdb=1&s=${season}&e=${episode}`,
+        {
+          method: "HEAD",
+          headers: { "User-Agent": BROWSER_UA },
+          signal: AbortSignal.timeout(2500),
+        },
+      ),
+    ]);
 
   const vixData = vixRes.status === "fulfilled" ? vixRes.value : null;
-  const isMultiembedOk = multiembedRes.status === "fulfilled";
-  const isAutoembedOk = autoembedRes.status === "fulfilled" && autoembedRes.value.ok;
-  const is2embedOk = twoembedRes.status === "fulfilled" && twoembedRes.value.ok;
+  const mbData = mbRes.status === "fulfilled" ? mbRes.value : null;
+  const isVidlinkOk =
+    vidlinkRes.status === "fulfilled" && vidlinkRes.value.status < 500;
+  const isVidfastOk =
+    vidfastRes.status === "fulfilled" && vidfastRes.value.status < 500;
+  const isMultiembedOk =
+    multiembedRes.status === "fulfilled" && multiembedRes.value.status < 500;
 
   const validServers: ServerOption[] = [];
 
-  // Server 1 (CineStream Fast HD): ALWAYS available as primary server (Direct HLS if available, or fast vidsrc.su embed)
+  // Server 1: Direct VixSrc HLS (with NetMirror audio fusion), or MovieBox/VidLink fallback
   validServers.push({
     id: "server1",
-    name: "Server 1 (CineStream Fast HD)",
-    badge: vixData?.masterPlaylistUrl ? "1080p Direct" : "Fast HD",
-    description: "Ultra-fast unblocked cloud stream with instant loading",
+    name: "Server 1 (CineStream Direct HD)",
+    badge: vixData?.masterPlaylistUrl
+      ? "Direct HLS"
+      : mbData?.masterPlaylistUrl
+      ? "Direct 1080p"
+      : "Cloud HD",
+    description: "Ad-free direct stream with multi-audio & subtitles",
   });
 
-  // Server 2 (MultiEmbed VIP HD): verified unblocked stream with multi-subtitles
-  if (isMultiembedOk) {
-    validServers.push({
-      id: "server2",
-      name: "Server 2 (MultiEmbed VIP HD)",
-      badge: "MultiEmbed HD",
-      description: "Ultra-reliable VIP streaming server with multi-subtitles",
-    });
-  }
+  // Server 2: MovieBox Direct 1080p MP4 (always listed; uses VidSrc.su embed if MovieBox lacks title)
+  validServers.push({
+    id: "server2",
+    name: mbData?.masterPlaylistUrl
+      ? "Server 2 (MovieBox Direct 1080p)"
+      : "Server 2 (VidSrc Cloud HD)",
+    badge: mbData?.masterPlaylistUrl
+      ? mbData.qualities[0]?.quality || "1080p MP4"
+      : "Fast HD",
+    description: mbData?.masterPlaylistUrl
+      ? "Direct 1080p MP4 stream with Hindi & English audio"
+      : "Fast modern HTML5 cloud stream",
+  });
 
-  // Server 3 (AutoEmbed Cloud HD): verified if AutoEmbed is reachable
-  if (isAutoembedOk) {
+  // Server 3: VidLink Cloud HD
+  if (isVidlinkOk) {
     validServers.push({
       id: "server3",
-      name: "Server 3 (AutoEmbed Cloud HD)",
-      badge: "Clean HD",
-      description: "Direct cloud backup stream without interruptions",
+      name: "Server 3 (VidLink Cloud HD)",
+      badge: "Cloud HD",
+      description: "Clean modern cloud player with multi-subtitles",
     });
   }
 
-  // Server 4 (2Embed Cloud Backup): verified if 2Embed is reachable
-  if (is2embedOk) {
+  // Server 4: VidFast Cloud HD
+  if (isVidfastOk) {
     validServers.push({
       id: "server4",
-      name: "Server 4 (2Embed Cloud Backup)",
+      name: "Server 4 (VidFast Cloud HD)",
       badge: "Fast HD",
+      description: "High-speed cloud backup stream",
+    });
+  }
+
+  // Server 5: MultiEmbed VIP Backup
+  if (isMultiembedOk) {
+    validServers.push({
+      id: "server5",
+      name: "Server 5 (MultiEmbed VIP)",
+      badge: "VIP Backup",
       description: "Global cloud stream backup",
     });
   }
 
-  // Only return verified, genuinely available servers. Fallback to Server 1 default only if empty.
-  const finalServers = validServers.length > 0 ? validServers : [AVAILABLE_SERVERS[0]];
+  const finalServers =
+    validServers.length > 0 ? validServers : [AVAILABLE_SERVERS[0], AVAILABLE_SERVERS[1]];
 
   availableServersCache.set(cacheKey, {
     data: finalServers,
-    expiresAt: Date.now() + 60 * 60 * 1000,
+    expiresAt: Date.now() + 30 * 60 * 1000,
   });
 
   return finalServers;
@@ -964,28 +1354,54 @@ export async function extractDirectStream(
   lang?: string,
   serverId?: string,
 ): Promise<StreamData | null> {
+  // Handle explicit cloud embed server requests (Server 3, Server 4, Server 5) immediately
+  if (serverId === "server3" || serverId === "server4" || serverId === "server5") {
+    return null;
+  }
+
   const cacheKey = `${type}_${tmdbId}_${season}_${episode}_${lang || "default"}_${serverId || "auto"}`;
   const cached = streamCache.get(cacheKey);
-
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
 
   const wantsHindi = Boolean(
-    lang && (lang.toLowerCase().includes("hin") || lang.toLowerCase() === "hi")
+    lang && (lang.toLowerCase().includes("hin") || lang.toLowerCase() === "hi"),
   );
 
-  // Probe both VixSrc and NetMirror in parallel
-  const probeTasks: [Promise<StreamData | null>, Promise<StreamData | null>] = [
+  // Explicit Server 2 request: prioritize MovieBox Direct 1080p MP4 (then NetMirror if non-bumper)
+  if (serverId === "server2" || serverId === "moviebox") {
+    const mbData = await extractMovieBoxStream(tmdbId, type, season, episode, lang);
+    if (mbData) {
+      streamCache.set(cacheKey, {
+        data: mbData,
+        expiresAt: Date.now() + 25 * 60 * 1000,
+      });
+      return mbData;
+    }
+    const netData = await extractNetMirrorEmbed(tmdbId, type, season, episode, lang);
+    if (netData && !netData.isAbuseVideo) {
+      streamCache.set(cacheKey, {
+        data: netData,
+        expiresAt: Date.now() + 30 * 60 * 1000,
+      });
+      return netData;
+    }
+    return null;
+  }
+
+  // Server 1 / Auto: probe VixSrc + NetMirror (+ MovieBox in parallel for instant fallback)
+  const [vixRes, netMirrorRes, mbRes] = await Promise.allSettled([
     extractVixSrcHLS(tmdbId, type, season, episode, lang),
     netMirrorCooldownUntil > Date.now()
       ? Promise.resolve(null)
       : extractNetMirrorEmbed(tmdbId, type, season, episode, lang),
-  ];
+    extractMovieBoxStream(tmdbId, type, season, episode, lang),
+  ]);
 
-  const [vixRes, netMirrorRes] = await Promise.allSettled(probeTasks);
   const vixData = vixRes.status === "fulfilled" ? vixRes.value : null;
   const netData = netMirrorRes.status === "fulfilled" ? netMirrorRes.value : null;
+  const mbData = mbRes.status === "fulfilled" ? mbRes.value : null;
 
   // Extract extra genuine audio tracks from NetMirror (especially Hindi) not already present in VixSrc
   const extraAudioList: ExtraAudioTrack[] = [];
@@ -996,14 +1412,14 @@ export async function extractDirectStream(
       const isAlreadyInVix = vixData?.audioTracks.some(
         (vt) =>
           vt.label.toLowerCase() === nTrack.label.toLowerCase() ||
-          vt.lang.toLowerCase() === nTrack.lang.toLowerCase()
+          vt.lang.toLowerCase() === nTrack.lang.toLowerCase(),
       );
       if (isAlreadyInVix) continue;
 
       const alreadyHas = extraAudioList.some(
         (ea) =>
           ea.label.toLowerCase() === nTrack.label.toLowerCase() ||
-          ea.lang === nTrack.lang.toLowerCase()
+          ea.lang === nTrack.lang.toLowerCase(),
       );
       if (!alreadyHas) {
         extraAudioList.push({
@@ -1016,68 +1432,57 @@ export async function extractDirectStream(
     }
   }
 
-  let chosenStream: StreamData | null = null;
+  const hasNetMirrorHindi = extraAudioList.some(
+    (ea) => ea.lang === "hin" || ea.label.toLowerCase().includes("hindi"),
+  );
   const isNetMirrorBumper = Boolean(netData?.isAbuseVideo);
 
-  // Handle explicit cloud embed server requests (Server 3, Server 4, Server 5)
-  if (serverId === "server3" || serverId === "server4" || serverId === "server5") {
-    return null;
-  }
+  let chosenStream: StreamData | null = null;
 
-  // Scenario 1: User requested Server 2 (Multi-Audio & Hindi Dubbed HD)
-  if (serverId === "server2" || serverId === "netmirror") {
+  // If user specifically wants Hindi:
+  // 1. Clean NetMirror full video (if not bumper)
+  // 2. VixSrc HLS fused with NetMirror Hindi audio track
+  // 3. MovieBox Hindi Dubbed 1080p MP4
+  // 4. VixSrc HLS or MovieBox default
+  if (wantsHindi) {
     if (netData && !isNetMirrorBumper) {
-      chosenStream = { ...netData };
-    } else if (extraAudioList.length > 0 && vixData) {
-      // NetMirror genuine audio fused with clean 1080p VixSrc video
-      chosenStream = {
-        ...vixData,
-        provider: "CineStream Multi-Audio HD",
-        extraAudio: extraAudioList,
-      };
-    } else {
-      // Fallback to Server 2 MultiEmbed
-      return null;
-    }
-  }
-
-  // Scenario 2: User requested specific language or Hindi
-  if (!chosenStream && (wantsHindi || lang)) {
-    if (netData && !isNetMirrorBumper) {
-      chosenStream = { ...netData };
+      chosenStream = { ...netData, audioTracks: [...netData.audioTracks] };
+    } else if (vixData && hasNetMirrorHindi) {
+      chosenStream = { ...vixData, audioTracks: [...vixData.audioTracks] };
+    } else if (
+      mbData &&
+      mbData.audioTracks.some((t) => t.lang.toUpperCase() === "HIN")
+    ) {
+      chosenStream = { ...mbData, audioTracks: [...mbData.audioTracks] };
     } else if (vixData) {
-      chosenStream = { ...vixData };
+      chosenStream = { ...vixData, audioTracks: [...vixData.audioTracks] };
+    } else if (mbData) {
+      chosenStream = { ...mbData, audioTracks: [...mbData.audioTracks] };
     }
-  }
-
-  // Scenario 3: Standard Server 1 or default
-  if (!chosenStream) {
+  } else {
+    // Standard Server 1: VixSrc Direct HLS -> MovieBox Direct 1080p MP4 -> clean NetMirror
     if (vixData) {
-      chosenStream = { ...vixData };
+      chosenStream = { ...vixData, audioTracks: [...vixData.audioTracks] };
+    } else if (mbData) {
+      chosenStream = { ...mbData, audioTracks: [...mbData.audioTracks] };
     } else if (netData && !isNetMirrorBumper) {
-      chosenStream = { ...netData };
+      chosenStream = { ...netData, audioTracks: [...netData.audioTracks] };
     }
-  }
-
-  // Fallback if still null
-  if (!chosenStream) {
-    if (vixData) chosenStream = { ...vixData };
-    else if (netData && !isNetMirrorBumper) chosenStream = { ...netData };
   }
 
   if (chosenStream) {
-    // If chosen stream is VixSrc or NetMirror video was a bumper, inject extra NetMirror audio
+    // Fuse NetMirror extra audio dubs (e.g. Hindi) into VixSrc HLS streams
     if (
       extraAudioList.length > 0 &&
+      chosenStream.format !== "mp4" &&
       (chosenStream.masterPlaylistUrl.includes("vixsrc") ||
         chosenStream.provider.includes("CineStream") ||
         isNetMirrorBumper)
     ) {
       chosenStream.extraAudio = extraAudioList;
 
-      // Add extra audio tracks to chosenStream.audioTracks if not already present
       const existingLangs = new Set(
-        chosenStream.audioTracks.map((t) => t.label.toLowerCase())
+        chosenStream.audioTracks.map((t) => t.label.toLowerCase()),
       );
 
       for (const ea of extraAudioList) {
@@ -1108,7 +1513,7 @@ export async function extractDirectStream(
 
     streamCache.set(cacheKey, {
       data: chosenStream,
-      expiresAt: Date.now() + 3 * 60 * 60 * 1000,
+      expiresAt: Date.now() + 25 * 60 * 1000,
     });
     return chosenStream;
   }
